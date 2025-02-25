@@ -2,7 +2,7 @@
 
 A sophisticated machine learning-based trading bot for MetaTrader 5 that uses multiple ML models to generate trading signals for forex and cryptocurrency pairs.
 
-![ML Trading Bot](https://github.com/username/ml-trading-bot/raw/main/screenshots/bot_interface.png)
+![ML Trading Bot](https://github.com/Mrfunk2fresh4ya/Machine-learning-trader-bot/raw/main/screenshots/bot_interface.png)
 
 ## Features
 
@@ -44,8 +44,8 @@ A sophisticated machine learning-based trading bot for MetaTrader 5 that uses mu
 
 1. Clone this repository:
 ```bash
-git clone https://github.com/username/ml-trading-bot.git
-cd ml-trading-bot
+git clone https://github.com/Mrfunk2fresh4ya/Machine-learning-trader-bot.git
+cd Machine-learning-trader-bot
 ```
 
 2. Install required packages:

@@ -17,8 +17,8 @@ This guide will help you get started with the ML Trading Bot quickly.
 
 1. **Clone or download the repository**
    ```bash
-   git clone https://github.com/username/ml-trading-bot.git
-   cd ml-trading-bot
+   git clone https://github.com/Mrfunk2fresh4ya/Machine-learning-trader-bot.git
+   cd Machine-learning-trader-bot
    ```
 
 2. **Install dependencies**
