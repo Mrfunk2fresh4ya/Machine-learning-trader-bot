@@ -1,231 +1,82 @@
-# ML Trading Bot - Developer Documentation
+# Developer Notes
 
-This document provides detailed technical information about the ML Trading Bot implementation, architecture, and code structure for developers who want to understand, modify, or extend the bot's functionality.
+## Architecture
 
-## Architecture Overview
-
-The ML Trading Bot is built around a single main class `MLTradingBot` that handles all aspects of the trading system:
-
-1. **GUI Interface**: Built with Tkinter for user interaction
-2. **Data Collection**: Fetches market data from MetaTrader 5
-3. **Signal Generation**: Uses ML models and technical analysis
-4. **Trade Execution**: Sends orders to MetaTrader 5
-5. **Position Management**: Monitors and manages open trades
-6. **Model Training**: Continuous learning system for ML models
-
-The system operates with multiple concurrent threads:
-- Main thread: GUI and user interaction
-- Trading thread: Signal generation and trade execution
-- Data collection thread: Market data retrieval
-- Learning thread: Model training (when activated)
-
-## Class Structure
-
-### MLTradingBot Class
-
-The main class that encapsulates all functionality:
-
-```python
-class MLTradingBot:
-    def __init__(self):
-        # Initialize variables, setup directories, create GUI
-        
-    def create_gui(self):
-        # Create the Tkinter GUI interface
-        
-    # GUI-related methods
-    def browse_mt5_path(self):
-    def connect_mt5(self):
-    def update_status(self, message, level="info"):
-    def update_gui(self):
-    def start_trading(self):
-    def stop_trading(self):
-    def toggle_trading(self):
-    def toggle_learning(self):
-    def close_profitable_trades(self):
-    def set_tight_sl(self):
-    def test_buy_eurusd(self):
-    
-    # Data collection and processing
-    def collect_market_data(self):
-    def calculate_indicators(self, df):
-    def calculate_atr(self, df, period=14):
-    def calculate_rsi(self, series, period=14):
-    
-    # Signal generation
-    def generate_signals(self, symbol):
-    def generate_basic_signals(self, symbol):
-    def generate_ml_signals(self, symbol):
-    def extract_features(self, symbol):
-    def find_best_symbol(self):
-    def update_chart(self, symbol):
-    
-    # Trading operations
-    def trading_loop(self):
-    def open_buy_position(self, symbol):
-    def open_sell_position(self, symbol):
-    def manage_positions(self):
-    def close_position(self, position):
-    def move_sl_to_breakeven(self, position):
-    
-    # Machine learning
-    def learning_loop(self):
-    def collect_historical_data(self, symbol):
-    def prepare_training_data(self, historical_data):
-    def train_models(self, symbol, X, y):
-    def save_models(self, symbol):
-    def load_models(self, symbol):
-    
-    # Cleanup
-    def on_close(self):
+```
+ GUI (main thread)  --commands-->  TradingEngine (worker thread)  -->  MT5Broker --> MetaTrader 5
+                    <--events----
 ```
 
-## Key Components
+- **One worker thread** owns the MT5 connection, the models and every decision.
+  The Tkinter GUI never calls MT5 and the engine never touches widgets: they talk through
+  `engine.commands` and `engine.events` queues. The GUI drains events every 200 ms.
+- Every `poll_seconds` the engine runs a **cycle**: for each symbol fetch closed bars for
+  the base and context timeframes, build features, decide, act; then manage positions.
 
-### 1. Data Collection and Processing
+## Data and features (`features.py`)
 
-The bot collects market data from MetaTrader 5 using the `collect_market_data()` method, which:
-- Fetches historical bars for each symbol and timeframe
-- Calculates technical indicators using `calculate_indicators()`
-- Stores data in the `current_data` dictionary
+- `MT5Broker.rates()` asks for bars starting at position 1, so the still-forming bar is
+  never used.
+- Indicators (`indicators.py`) use Wilder's RSI/ATR and EMAs with warm-up periods; nothing is
+  back-filled, so early rows are NaN and are skipped instead of filled with future values.
+- Features are scale-free (returns, distance to EMAs, ATR multiples, RSI/100, volume ratio)
+  so a model is not tied to the price level.
+- Context timeframes are joined with `merge_asof(direction="backward")` on **close time**:
+  a base bar closing at 10:10 sees the H1 bar 09:00-10:00, never 10:00-11:00.
+  `tests/test_features.py::test_no_lookahead` changes every bar closing after a cut-off and
+  checks that no earlier feature changes.
 
-Technical indicators calculated include:
-- EMAs (9, 21, 50, 200)
-- Volume indicators
-- Price action metrics
-- Trend indicators
-- ATR for volatility
-- RSI for momentum
+## Labels and model (`features.py`, `model.py`)
 
-### 2. Signal Generation
+- `triple_barrier_labels`: for each bar, would a long (TP `tp_atr`, SL `sl_atr`) hit TP
+  first within `horizon_bars`? Would the mirrored short? If both barriers fall in one bar,
+  it counts as a loss.
+- `SignalModel.train`: time-ordered split, oldest 75 % train / newest 25 % test, with a gap
+  of `horizon_bars` so training labels cannot see the test period.
+  `HistGradientBoostingClassifier` (fast, no TensorFlow).
+- The report stores, per side, how many test bars produced a signal and how often that
+  trade actually won. `is_trusted` requires `precision >= breakeven + min_edge` on at least
+  `min_validation_signals` signals. Break-even = `sl / (sl + tp)`. Time-outs count as
+  losses, which is conservative.
+- Models are saved as `models/<SYMBOL>.joblib` with the feature list, scikit-learn version
+  and report. Loading refuses files with different features or library versions.
 
-Signal generation occurs in two ways:
+## Engine rules (`engine.py`)
 
-#### Basic Signals (`generate_basic_signals()`)
-- EMA crossovers (9 and 21 period)
-- RSI overbought/oversold conditions
-- Price relation to EMA200
-- Volume confirmation
-- Trend alignment
+- Acts at most once per closed bar per symbol (`last_bar`), so a lasting signal can't stack trades.
+- Opposite signal: close the bot's opposite position first; if that fails, don't open.
+- Limits: `max_positions_per_symbol` for the signal's side, `max_total_positions` across symbols.
+- Management (live mode only): breakeven once price moved `breakeven_atr` x ATR; time stop
+  after `horizon_bars` base bars, measured in server time (`tick.time - position.time`).
+- `BrokerError` covers every failed MT5 call. A failed `positions_get` raises; it is never
+  read as "no positions".
 
-#### ML Signals (`generate_ml_signals()`)
-- Feature extraction from market data
-- Scaling features using StandardScaler
-- Prediction using Random Forest and Gradient Boosting models
-- Confidence scoring based on prediction probabilities
-- Fallback to basic signals when confidence is low
+## Broker (`broker.py`)
 
-### 3. Machine Learning System
+- Lot sizes are rounded **down** to `volume_step`; below `volume_min` the order is refused.
+- SL/TP are pushed out to at least the symbol's stops level and rounded to its digits.
+- The filling mode is picked from `symbol_info.filling_mode` (FOK, IOC, else RETURN).
+- `order_send` returning `None` is handled.
 
-The ML system consists of:
+## Backtest (`backtest.py`)
 
-#### Feature Engineering (`extract_features()`)
-- Extracts 15 features per timeframe from market data
-- Combines features from multiple timeframes (1m, 5m, 15m, 1h)
-- Normalizes and scales features
+Trains on the first 70 % (with its own 75/25 validation inside), then walks the rest bar
+by bar with the same signal and trust rules, one position at a time, charging
+`spread_atr` x ATR per trade. Results are in R (1R = stop distance).
 
-#### Model Training (`train_models()`)
-- Collects historical data for training
-- Prepares labeled training data with future price movements
-- Trains Random Forest and Gradient Boosting models
-- Optionally trains LSTM models for large datasets
-- Evaluates model accuracy
-- Saves models to disk
+## Tests
 
-#### Model Persistence
-- Models are saved using joblib
-- Scalers are saved to ensure consistent feature scaling
-- Models are loaded automatically when needed
+```bash
+pip install pytest
+python -m pytest
+```
 
-### 4. Trading Logic
+The suite uses synthetic data and a fake broker, so it needs neither MT5 nor a network.
 
-The trading system:
+## Extending
 
-- Evaluates signals for all symbols
-- Selects the symbol with highest win probability
-- Executes trades only when confidence exceeds risk threshold
-- Sets dynamic stop loss and take profit based on ATR
-- Manages positions with trailing stop loss
-- Closes positions on trend reversal signals
-
-### 5. GUI Interface
-
-The GUI provides:
-
-- Connection settings for MetaTrader 5
-- Trading parameter controls
-- Real-time signal indicators
-- Price chart visualization
-- Trading log with color-coded messages
-- Buttons for manual trading operations
-
-## Threading Model
-
-The bot uses multiple threads to handle different tasks concurrently:
-
-1. **Main Thread**: Runs the Tkinter GUI event loop
-2. **Data Collection Thread**: Continuously fetches market data
-3. **Trading Thread**: Processes signals and executes trades
-4. **Learning Thread**: Trains ML models when learning mode is active
-
-Threads communicate through shared data structures:
-- `current_data`: Market data
-- `signals`: Generated trading signals
-- `winrates`: Signal confidence scores
-- `is_trading_active` and `is_learning_active` flags
-
-## Error Handling
-
-The bot implements error handling through:
-- Try/except blocks in critical sections
-- Status updates with error level
-- Fallback mechanisms (e.g., basic signals when ML fails)
-- Reconnection attempts for MT5
-
-## Extending the Bot
-
-### Adding New Symbols
-
-To add new trading symbols:
-1. Add the symbol to the `symbols` list in `__init__()`
-2. Ensure the symbol is available in your MT5 terminal
-3. Train models for the new symbol using learning mode
-
-### Adding New Indicators
-
-To add new technical indicators:
-1. Implement the indicator calculation in `calculate_indicators()`
-2. Update feature extraction in `extract_features()`
-3. Modify signal generation logic as needed
-
-### Adding New ML Models
-
-To add new ML models:
-1. Add model training code in `train_models()`
-2. Add model saving/loading in `save_models()` and `load_models()`
-3. Incorporate model predictions in `generate_ml_signals()`
-
-## Performance Considerations
-
-- The bot is designed to run continuously
-- Memory usage increases with historical data size
-- CPU usage spikes during model training
-- Network traffic depends on the number of symbols and timeframes
-
-## Known Limitations
-
-1. Requires active MT5 connection
-2. Initial model training requires sufficient historical data
-3. Signal quality depends on market conditions
-4. No backtesting functionality built-in
-5. Limited to the symbols specified in the code
-
-## Future Improvements
-
-Potential areas for enhancement:
-1. Backtesting system for strategy validation
-2. More advanced ML models (XGBoost, Deep Learning)
-3. Sentiment analysis from news feeds
-4. Portfolio optimization for multi-symbol trading
-5. Web-based interface for remote monitoring
-6. Performance metrics and reporting 
+- **Symbols/timeframes**: edit `config.json`, then retrain (feature names include the timeframe).
+- **Features**: add to `_BASE_FEATURES` and `_tf_features`; old models will refuse to
+  load until retrained.
+- **Another model**: anything with `predict_proba` and `classes_` can replace the estimator
+  in `SignalModel.train`.

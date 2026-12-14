@@ -91,3 +91,7 @@ logs/
 screenshots/
 *.log
 mt5_config.ini 
+# Bot runtime files
+config.json
+models/
+backtest_*.csv
