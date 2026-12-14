@@ -25,6 +25,8 @@ class FakeBroker:
         self.closed = []
         self.sl_changes = []
         self._ticket = 100
+        self.symbols = {"AAA"}
+        self.shutdowns = 0
 
     def rates(self, symbol, tf, count):
         df = self.frames[tf]
@@ -62,8 +64,17 @@ class FakeBroker:
         position.sl = sl
         return OrderResult(True, "modified")
 
+    def has_symbol(self, symbol):
+        return symbol in self.symbols
+
+    def suggest_symbols(self, symbol):
+        return ["EURUSD.m"] if symbol.startswith("EUR") else []
+
+    def account_summary(self):
+        return {"login": 1, "server": "Fake", "balance": 1000.0, "equity": 1000.0, "currency": "USD", "is_demo": True}
+
     def shutdown(self):
-        pass
+        self.shutdowns += 1
 
 
 class StubModel:
@@ -209,3 +220,71 @@ def test_config_validation(tmp_path):
     loaded = BotConfig.load(path)  # creates defaults
     assert path.exists() and loaded == BotConfig()
     assert BotConfig().paper_mode is True
+
+
+def test_unknown_symbols_skipped_once(market):
+    eng, broker = make_engine(market)
+    eng.cfg.symbols = ["AAA", "EURXXX", "ZZZ"]
+    eng.check_symbols()
+    msgs = logs(eng)
+    assert eng.available == ["AAA"]
+    assert any("EURXXX is not offered" in m and "EURUSD.m" in m for m in msgs)
+    assert any("ZZZ is not offered" in m and "nothing similar" in m for m in msgs)
+    eng.cycle()
+    eng.cycle()
+    assert not any("ZZZ" in m for m in logs(eng))  # no repeated errors every cycle
+
+
+def test_broker_refusal_retried_once_per_bar(market):
+    eng, broker = make_engine(market, side=0)
+    eng.cycle()
+    atr = eng.last_atr["AAA"]
+    p = broker.add_position("AAA", 1, price_open=100.0, price_current=100.0 + 2 * atr, sl=99.0)
+    calls = []
+    broker.modify_sl = lambda pos, sl: calls.append(sl) or OrderResult(False, "retcode 10016: invalid stops")
+    for _ in range(4):
+        eng.manage_positions()
+    assert len(calls) == 1
+    broker.offset -= 1
+    eng.cycle()  # new bar -> one more try
+    assert len(calls) == 2
+
+
+def test_bad_setting_rejected_and_reported(market):
+    eng, _ = make_engine(market)
+    eng.handle(("update_config", {"lot_size": -1}))
+    events = []
+    while not eng.events.empty():
+        events.append(eng.events.get())
+    assert eng.cfg.lot_size == 0.01
+    assert any(e[0] == "log" and "Setting not applied" in e[2] for e in events)
+    assert any(e[0] == "config" and e[1]["lot_size"] == 0.01 for e in events)
+
+
+def test_worker_disconnects_on_stop(market):
+    eng, broker = make_engine(market)
+    eng.cfg.poll_seconds = 0.05
+    eng.start()
+    eng.stop()
+    assert broker.shutdowns == 1
+
+
+def test_train_skips_unavailable_and_always_reports(market, tmp_path):
+    eng, broker = make_engine(market, model_dir=str(tmp_path))
+    eng.available = []
+    eng.train(["AAA"])
+    events = []
+    while not eng.events.empty():
+        events.append(eng.events.get())
+    assert any(e[0] == "trained" for e in events)
+    assert not list(tmp_path.iterdir())
+
+
+def test_suggest_symbols():
+    names = ["EURUSD.m", "EURGBP", "GOLD", "XAUUSD+", "GCEG21", "BTCUSD", "AUDUSD"]
+    b = MT5Broker(magic=1)
+    b._mt5 = SimpleNamespace(symbols_get=lambda: [SimpleNamespace(name=n) for n in names])
+    assert b.suggest_symbols("EURUSD")[0] == "EURUSD.m"
+    gold = b.suggest_symbols("XAUUSD")
+    assert "XAUUSD+" in gold and "GOLD" in gold and "AUDUSD" not in gold
+    assert b.suggest_symbols("SOLUSD") == []

@@ -44,9 +44,11 @@ def backtest(
     train_fraction: float = 0.7,
     cost_atr: Optional[float] = None,
     only_trusted: bool = True,
+    spread_price: Optional[float] = None,
 ) -> BacktestResult:
-    """Costs are charged per trade as ``cost_atr`` x ATR (spread + commission)."""
-    cost = cfg.spread_atr if cost_atr is None else cost_atr
+    """Each trade pays a cost: ``cost_atr`` x ATR if given, else ``spread_price`` (in price
+    units, e.g. the broker's current spread) converted at that bar's ATR, else config
+    ``spread_atr`` x ATR."""
     X, meta = build_features(frames, cfg.base_timeframe, cfg.context_timeframes)
     y = triple_barrier_labels(meta, cfg.horizon_bars, cfg.sl_atr, cfg.tp_atr)
     n = len(X)
@@ -77,6 +79,12 @@ def backtest(
         if side == 0 or not allowed[side] or idx >= n - 1:
             i += 1
             continue
+        if cost_atr is not None:
+            cost = cost_atr
+        elif spread_price is not None:
+            cost = spread_price / float(meta["atr"].iloc[idx])
+        else:
+            cost = cfg.spread_atr
         r, exit_idx = simulate_trade(side, idx, meta, cfg.horizon_bars, cfg.sl_atr, cfg.tp_atr, cost)
         rows.append({"entry_time": meta["close_time"].iloc[idx], "side": side, "r": r,
                      "exit_time": meta["close_time"].iloc[exit_idx]})

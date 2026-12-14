@@ -10,7 +10,7 @@ import threading
 import time
 import traceback
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -60,6 +60,8 @@ class TradingEngine:
         self.models: Dict[str, SignalModel] = {}
         self.last_bar: Dict[str, pd.Timestamp] = {}
         self.last_atr: Dict[str, float] = {}
+        self.available: List[str] = list(config.symbols)  # narrowed to what the broker offers on connect
+        self._attempted: Dict[Tuple[int, str], Any] = {}  # (ticket, action) -> bar, to retry at most once per bar
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -69,14 +71,11 @@ class TradingEngine:
         self._thread.start()
 
     def stop(self, timeout: float = 5.0) -> None:
+        """Stop the worker; it disconnects from MT5 itself (MT5 is only used from that thread)."""
         self._stop.set()
         self.commands.put(("noop",))
         if self._thread:
             self._thread.join(timeout)
-        try:
-            self.broker.shutdown()
-        except Exception:
-            pass
 
     def submit(self, name: str, *args: Any) -> None:
         self.commands.put((name, *args))
@@ -99,6 +98,10 @@ class TradingEngine:
                 self.log("debug", traceback.format_exc())
             if cmd is None:
                 next_cycle = time.monotonic() + self.cfg.poll_seconds
+        try:
+            self.broker.shutdown()
+        except Exception:
+            pass
 
     # ---------------------------------------------------------------- events
     def log(self, level: str, message: str) -> None:
@@ -117,6 +120,7 @@ class TradingEngine:
             self._emit("account", account)
             kind = "DEMO" if account["is_demo"] else "REAL MONEY"
             self.log("info", f"Connected to {account['server']} account {account['login']} ({kind})")
+            self.check_symbols()
             self.load_models()
         elif name == "set_trading":
             self.trading_enabled = bool(args[0])
@@ -124,11 +128,15 @@ class TradingEngine:
             self.log("trade", f"Auto-trading {'ON (' + mode + ')' if self.trading_enabled else 'OFF'}")
             self._emit("trading", self.trading_enabled)
         elif name == "update_config":
-            new = dataclasses.replace(self.cfg, **args[0])
-            new.validate()
-            self.cfg = new
-            self.broker.magic = new.magic
-            self._emit("config", dataclasses.asdict(new))
+            try:
+                new = dataclasses.replace(self.cfg, **args[0])
+                new.validate()
+                self.cfg = new
+                self.broker.magic = new.magic
+            except (TypeError, ValueError) as exc:
+                self.log("error", f"Setting not applied: {exc}")
+            finally:
+                self._emit("config", dataclasses.asdict(self.cfg))  # GUI re-syncs to what is in force
         elif name == "train":
             self.train(args[0] if args else self.cfg.symbols)
         elif name == "close_profitable":
@@ -138,10 +146,23 @@ class TradingEngine:
         else:
             self.log("warning", f"Unknown command {name}")
 
+    # --------------------------------------------------------------- symbols
+    def check_symbols(self) -> None:
+        """Skip symbols the broker does not offer, once, instead of erroring every cycle."""
+        self.available = []
+        for symbol in self.cfg.symbols:
+            if self.broker.has_symbol(symbol):
+                self.available.append(symbol)
+                continue
+            hint = self.broker.suggest_symbols(symbol)
+            tip = f"; similar: {', '.join(hint)}" if hint else "; nothing similar on this broker"
+            self.log("warning", f"{symbol} is not offered by this broker, skipped{tip}. Edit symbols in config.json.")
+            self._emit("signal", SignalState(symbol, 0, None, "none", None, False, None, "not offered by this broker"))
+
     # ---------------------------------------------------------------- models
     def load_models(self) -> None:
         expected = columns_for(self.cfg)
-        for symbol in self.cfg.symbols:
+        for symbol in self.available:
             path = model_path(self.cfg, symbol)
             if not path.exists():
                 self.log("info", f"{symbol}: no model yet (click Train models)")
@@ -154,22 +175,31 @@ class TradingEngine:
                 self.log("warning", str(exc))
 
     def train(self, symbols) -> None:
-        for symbol in symbols:
-            self.log("info", f"{symbol}: training on {self.cfg.history_bars} bars per timeframe...")
-            try:
-                frames = fetch_frames(self.broker, self.cfg, symbol, self.cfg.history_bars)
-                model = train_from_frames(self.cfg, symbol, frames)
-            except (BrokerError, ValueError) as exc:
-                self.log("error", f"{symbol}: training failed: {exc}")
-                continue
-            model.save(model_path(self.cfg, symbol))
-            self.models[symbol] = model
-            self.log("info", describe(model, self.cfg))
-        self._emit("trained", list(self.models))
+        try:
+            for symbol in symbols:
+                if symbol not in self.available:
+                    self.log("warning", f"{symbol}: not offered by this broker, not trained")
+                    continue
+                self.log("info", f"{symbol}: training on {self.cfg.history_bars} bars per timeframe...")
+                try:
+                    frames = fetch_frames(self.broker, self.cfg, symbol, self.cfg.history_bars)
+                    model = train_from_frames(self.cfg, symbol, frames)
+                    model.save(model_path(self.cfg, symbol))
+                except (BrokerError, ValueError, OSError) as exc:
+                    self.log("error", f"{symbol}: training failed: {exc}")
+                    continue
+                self.models[symbol] = model
+                self.log("info", describe(model, self.cfg))
+        finally:
+            self._emit("trained", list(self.models))  # re-enables the Train button
 
     # ----------------------------------------------------------------- cycle
     def cycle(self) -> None:
-        for symbol in self.cfg.symbols:
+        try:
+            self._emit("account", self.broker.account_summary())
+        except BrokerError:
+            pass
+        for symbol in self.available:
             try:
                 self.process_symbol(symbol)
             except BrokerError as exc:
@@ -264,14 +294,26 @@ class TradingEngine:
             tick = self.broker.tick(p.symbol)
             age_s = int(tick.time) - int(p.time)
             if age_s >= self.cfg.horizon_bars * self.cfg.base_minutes * 60:
-                res = self.broker.close(p, "ML bot time stop")
-                self.log("trade" if res.ok else "error", f"{p.symbol} #{p.ticket} time stop: {res.message}")
+                if self._first_try(p, "time_stop"):
+                    res = self.broker.close(p, "ML bot time stop")
+                    self.log("trade" if res.ok else "error", f"{p.symbol} #{p.ticket} time stop: {res.message}")
                 continue
             moved = (p.price_current - p.price_open) * side
             sl_behind_entry = (p.sl == 0) or (p.sl < p.price_open if side == 1 else p.sl > p.price_open)
-            if moved >= self.cfg.breakeven_atr * atr and sl_behind_entry:
+            if moved >= self.cfg.breakeven_atr * atr and sl_behind_entry and self._first_try(p, "breakeven"):
                 res = self.broker.modify_sl(p, p.price_open)
                 self.log("trade" if res.ok else "error", f"{p.symbol} #{p.ticket} SL to breakeven: {res.message}")
+        open_tickets = {p.ticket for p in self.broker.positions()}
+        self._attempted = {k: v for k, v in self._attempted.items() if k[0] in open_tickets}
+
+    def _first_try(self, position: Any, action: str) -> bool:
+        """True once per closed bar for each (position, action), so a broker refusal is not retried every cycle."""
+        key = (position.ticket, action)
+        bar = self.last_bar.get(position.symbol)
+        if self._attempted.get(key) == bar:
+            return False
+        self._attempted[key] = bar
+        return True
 
     def close_bot_positions(self, only_profitable: bool) -> None:
         closed = 0

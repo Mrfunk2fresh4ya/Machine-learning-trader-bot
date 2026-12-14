@@ -78,3 +78,12 @@ def test_train_and_backtest_on_market_like_data(frames):
         entries = result.trade_log["entry_time"].to_numpy()
         exits = result.trade_log["exit_time"].to_numpy()
         assert (entries[1:] >= exits[:-1]).all()
+
+
+def test_backtest_charges_spread(frames):
+    cfg = BotConfig()
+    free = backtest(cfg, "SYN", frames, only_trusted=False, cost_atr=0.0)
+    costly = backtest(cfg, "SYN", frames, only_trusted=False, spread_price=0.5)
+    if free.trades:
+        assert costly.trades == free.trades
+        assert costly.total_r < free.total_r

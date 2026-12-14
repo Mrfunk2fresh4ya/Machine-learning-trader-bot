@@ -25,6 +25,7 @@ class App:
         self.config_path = config_path
         self.account: Optional[dict] = None
         self.trading = False
+        self.training = False
         self.charts: Dict[str, pd.DataFrame] = {}
         self.chart_symbol: Optional[str] = cfg.symbols[0] if cfg.symbols else None
 
@@ -54,8 +55,11 @@ class App:
         ctrl.pack(fill=tk.X, pady=6)
         ttk.Label(ctrl, text="Lot size:").grid(row=0, column=0)
         self.lot_var = tk.DoubleVar(value=self.cfg.lot_size)
-        ttk.Spinbox(ctrl, from_=0.01, to=100, increment=0.01, textvariable=self.lot_var, width=8,
-                    command=self.push_settings).grid(row=0, column=1, padx=4)
+        lot_box = ttk.Spinbox(ctrl, from_=0.01, to=100, increment=0.01, textvariable=self.lot_var, width=8,
+                              command=self.push_settings)
+        lot_box.grid(row=0, column=1, padx=4)
+        lot_box.bind("<Return>", lambda _e: self.push_settings())
+        lot_box.bind("<FocusOut>", lambda _e: self.push_settings())
         self.paper_var = tk.BooleanVar(value=self.cfg.paper_mode)
         ttk.Checkbutton(ctrl, text="Paper mode (log trades, send nothing)", variable=self.paper_var,
                         command=self.push_settings).grid(row=0, column=2, padx=10)
@@ -124,6 +128,9 @@ class App:
         try:
             lot = float(self.lot_var.get())
         except (tk.TclError, ValueError):
+            self.lot_var.set(self.cfg.lot_size)
+            return
+        if lot == self.cfg.lot_size and bool(self.paper_var.get()) == self.cfg.paper_mode:
             return
         paper = bool(self.paper_var.get())
         if not paper and self.trading and not self.confirm_live():
@@ -151,6 +158,8 @@ class App:
         self.engine.submit("set_trading", not self.trading)
 
     def train(self) -> None:
+        self.training = True
+        self.train_btn.config(state=tk.DISABLED, text="Training...")
         self.engine.submit("train", list(self.cfg.symbols))
 
     def confirm_close(self, only_profitable: bool) -> None:
@@ -197,8 +206,18 @@ class App:
                 + ("DEMO" if demo else "REAL MONEY")
             )
             self.account_label.config(fg="#0a7d2c" if demo else "#b3261e")
-            for b in (self.trade_btn, self.train_btn, self.close_profit_btn, self.close_all_btn):
+            for b in (self.trade_btn, self.close_profit_btn, self.close_all_btn):
                 b.config(state=tk.NORMAL)
+            if not self.training:
+                self.train_btn.config(state=tk.NORMAL)
+        elif kind == "trained":
+            self.training = False
+            self.train_btn.config(state=tk.NORMAL, text="Train models")
+        elif kind == "config":
+            self.cfg.lot_size = event[1]["lot_size"]
+            self.cfg.paper_mode = event[1]["paper_mode"]
+            self.lot_var.set(self.cfg.lot_size)
+            self.paper_var.set(self.cfg.paper_mode)
         elif kind == "trading":
             self.trading = event[1]
             self.trade_btn.config(text="Stop auto-trading" if self.trading else "Start auto-trading")

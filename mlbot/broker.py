@@ -95,10 +95,35 @@ class MT5Broker:
         mt5 = self._api()
         info = mt5.symbol_info(symbol)
         if info is None:
-            raise BrokerError(f"Unknown symbol {symbol}")
+            hint = self.suggest_symbols(symbol)
+            extra = f" (similar on this broker: {', '.join(hint)})" if hint else " (this broker has nothing similar)"
+            raise BrokerError(f"Unknown symbol {symbol}{extra}")
         if not info.visible and not mt5.symbol_select(symbol, True):
             raise BrokerError(f"Cannot select symbol {symbol}")
         return info
+
+    def has_symbol(self, symbol: str) -> bool:
+        return self._api().symbol_info(symbol) is not None
+
+    def suggest_symbols(self, symbol: str, limit: int = 5) -> List[str]:
+        """Broker symbols that look like ``symbol`` (e.g. EURUSD -> EURUSD.m, XAUUSD -> GOLD)."""
+        import difflib
+
+        names = [s.name for s in (self._api().symbols_get() or ())]
+        aliases = {"XAUUSD": ["GOLD", "XAU"], "XAGUSD": ["SILVER", "XAG"]}
+        keys = [symbol.upper(), symbol.upper()[:3], *aliases.get(symbol.upper(), [])]
+        contains = [n for n in names if any(n.upper().startswith(k) for k in keys)]
+        contains.sort(key=lambda n: (len(n), n))
+        # Fuzzy matches must share the base asset (first 3 letters): XAUUSD must not suggest AUDUSD.
+        close = [
+            n for n in difflib.get_close_matches(symbol, names, n=limit * 4, cutoff=0.75)
+            if n.upper()[:3] == symbol.upper()[:3]
+        ]
+        out: List[str] = []
+        for n in close + contains:
+            if n not in out:
+                out.append(n)
+        return out[:limit]
 
     def rates(self, symbol: str, timeframe: str, count: int) -> pd.DataFrame:
         """The last ``count`` *closed* bars (the still-forming bar is excluded)."""

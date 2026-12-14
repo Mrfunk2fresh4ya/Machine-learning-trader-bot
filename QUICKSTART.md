@@ -47,7 +47,7 @@
 |---|---|
 | `MT5 initialize failed` | Start MT5, or set the terminal path (`terminal64.exe`) |
 | `not logged in` | Log in to an account in MT5 |
-| `Unknown symbol X` | Use the broker's exact symbol name in `config.json` |
+| `X is not offered by this broker` | Use a name from the "similar" list in `config.json`, or remove the symbol. Futures brokers (e.g. AMP) list gold/crypto only as dated contracts (`GCEG21`, `ETH21`) that expire; the bot is built for continuous spot/CFD symbols, so use a CFD broker demo for XAUUSD/ETHUSD/SOLUSD |
 | `only N usable rows` | Increase *Max bars in chart* in MT5, or `history_bars` |
 | `lot ... is below ... minimum` | Raise `lot_size` to the symbol's minimum |
 | `retcode 10030` (unsupported filling) | Report it; the bot picks FOK/IOC/RETURN from the symbol settings |
