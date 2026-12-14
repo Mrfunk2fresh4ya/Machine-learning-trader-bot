@@ -64,6 +64,26 @@ python main.py --config configs/amp-futures.json
 
 Set `commission_per_lot` in that file to your real round-turn commission (the preset assumes $2).
 
+## Finding settings per symbol
+
+```bash
+python main.py --config configs/amp-futures.json search           # report only
+python main.py --config configs/amp-futures.json search --apply   # store winners + retrain
+```
+
+Tries 3 timeframe sets (M5, M15, H1 base) x 4 stop/target/time-stop combinations per symbol:
+
+- **Walk-forward:** the model is retrained on everything before each of 4 test blocks and trades
+  that block exactly as live: same trust gate, cost filter, spread + commission.
+- **Conservative ranking:** mean trade result minus one standard error, needing >= 30 trades.
+- **Untouched holdout:** the newest 20% of data is never used for choosing. The winner is
+  recommended only if it is still profitable there (>= 10 trades).
+- `--apply` writes winners to `symbol_overrides` in the config and retrains those models;
+  symbols without a winner are left as they are.
+
+Expect "nothing recommended" often: that means no setting showed a reliable edge after costs,
+and the bot correctly stays out.
+
 ## Requirements
 
 - Windows with the MetaTrader 5 terminal, logged in to an account
@@ -101,6 +121,7 @@ Settings live in `config.json`, created with defaults on first run. The importan
 | `paper_mode` | true | Log trades instead of sending them |
 | `allow_rule_signals` | true | EMA-cross fallback for symbols without a model |
 | `magic` | 20250225 | Tag on the bot's orders |
+| `symbol_overrides` | {} | Per-symbol timeframes / geometry (written by `search --apply`) |
 
 ## Project layout
 
@@ -117,6 +138,7 @@ mlbot/sessions.py  CME hours, US Eastern time, session features
 mlbot/engine.py    trading engine (one worker thread)
 mlbot/gui.py       Tkinter GUI
 mlbot/backtest.py  walk-forward backtest
+mlbot/search.py    walk-forward settings search with holdout
 tests/             pytest suite (no MT5 needed)
 ```
 

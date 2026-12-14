@@ -37,6 +37,47 @@ class BacktestResult:
         )
 
 
+def trade_period(
+    cfg: BotConfig,
+    meta: pd.DataFrame,
+    sides: np.ndarray,
+    allowed: Dict[int, bool],
+    start: int,
+    stop: int,
+    cost_atr: Optional[float] = None,
+    spread_price: Optional[float] = None,
+) -> List[dict]:
+    """Trade rows ``start..stop-1`` of ``meta`` one position at a time.
+
+    ``sides[k]`` is the signal at row ``start + k``. Each trade pays a cost: ``cost_atr`` x ATR
+    if given, else ``spread_price`` (price units) converted at that bar's ATR, else config
+    ``spread_atr`` x ATR. Trades costing more than ``max_cost_r`` of the stop are skipped, as live.
+    """
+    rows: List[dict] = []
+    i = 0
+    n = len(meta)
+    while start + i < stop:
+        side = int(sides[i])
+        idx = start + i
+        if side == 0 or not allowed[side] or idx >= n - 1:
+            i += 1
+            continue
+        if cost_atr is not None:
+            cost = cost_atr
+        elif spread_price is not None:
+            cost = spread_price / float(meta["atr"].iloc[idx])
+        else:
+            cost = cfg.spread_atr
+        if cfg.max_cost_r > 0 and cost / cfg.sl_atr > cfg.max_cost_r:
+            i += 1  # the live engine would skip this trade as too expensive
+            continue
+        r, exit_idx = simulate_trade(side, idx, meta, cfg.horizon_bars, cfg.sl_atr, cfg.tp_atr, cost)
+        rows.append({"entry_time": meta["close_time"].iloc[idx], "side": side, "r": r,
+                     "exit_time": meta["close_time"].iloc[exit_idx]})
+        i = exit_idx - start + 1
+    return rows
+
+
 def backtest(
     cfg: BotConfig,
     symbol: str,
@@ -71,28 +112,7 @@ def backtest(
         for side in (1, -1)
     }
 
-    rows: List[dict] = []
-    i = 0
-    while i < len(test):
-        side = int(sides[i])
-        idx = start + i
-        if side == 0 or not allowed[side] or idx >= n - 1:
-            i += 1
-            continue
-        if cost_atr is not None:
-            cost = cost_atr
-        elif spread_price is not None:
-            cost = spread_price / float(meta["atr"].iloc[idx])
-        else:
-            cost = cfg.spread_atr
-        if cfg.max_cost_r > 0 and cost / cfg.sl_atr > cfg.max_cost_r:
-            i += 1  # the live engine would skip this trade as too expensive
-            continue
-        r, exit_idx = simulate_trade(side, idx, meta, cfg.horizon_bars, cfg.sl_atr, cfg.tp_atr, cost)
-        rows.append({"entry_time": meta["close_time"].iloc[idx], "side": side, "r": r,
-                     "exit_time": meta["close_time"].iloc[exit_idx]})
-        i = exit_idx - start + 1  # one position at a time
-
+    rows = trade_period(cfg, meta, sides, allowed, start, n, cost_atr, spread_price)
     log = pd.DataFrame(rows, columns=["entry_time", "side", "r", "exit_time"])
     r = log["r"].to_numpy(float)
     equity = np.cumsum(r)

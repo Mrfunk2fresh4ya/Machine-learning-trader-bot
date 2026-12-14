@@ -81,9 +81,11 @@ class Market:
         tips = ([f"futures: {futures}"] if futures else []) + ([f"similar: {', '.join(hint)}"] if hint else [])
         return "not offered by this broker" + (f"; {'; '.join(tips)}" if tips else "")
 
-    def frames(self, name: str, count: int) -> Dict[str, pd.DataFrame]:
+    def frames(self, name: str, count: int, timeframes=None) -> Dict[str, pd.DataFrame]:
+        """Closed bars for the symbol's timeframes (or the ones given), continuous for futures roots."""
         inst = self.instruments[name]
-        tfs = [self.cfg.base_timeframe, *self.cfg.context_timeframes]
+        cfg = self.cfg.for_symbol(name)
+        tfs = list(timeframes) if timeframes else [cfg.base_timeframe, *cfg.context_timeframes]
         if not inst.is_futures:
             return {tf: self.broker.rates(name, tf, count) for tf in tfs}
         now = self.broker.now()

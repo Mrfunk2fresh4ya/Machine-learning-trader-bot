@@ -177,15 +177,16 @@ class TradingEngine:
 
     # ---------------------------------------------------------------- models
     def load_models(self) -> None:
-        expected = columns_for(self.cfg)
         for symbol in self.available:
-            path = model_path(self.cfg, symbol)
+            cfg = self.cfg.for_symbol(symbol)
+            expected = columns_for(cfg)
+            path = model_path(cfg, symbol)
             if not path.exists():
                 self.log("info", f"{symbol}: no model yet (click Train models)")
                 continue
             try:
                 self.models[symbol] = SignalModel.load(path, expected)
-                self.log("info", describe(self.models[symbol], self.cfg))
+                self.log("info", describe(self.models[symbol], cfg))
             except ModelLoadError as exc:
                 self.models.pop(symbol, None)
                 self.log("warning", str(exc))
@@ -196,16 +197,17 @@ class TradingEngine:
                 if symbol not in self.available:
                     self.log("warning", f"{symbol}: not offered by this broker, not trained")
                     continue
-                self.log("info", f"{symbol}: training on {self.cfg.history_bars} bars per timeframe...")
+                cfg = self.cfg.for_symbol(symbol)
+                self.log("info", f"{symbol}: training on {cfg.history_bars} bars per timeframe...")
                 try:
-                    frames = self.market.frames(symbol, self.cfg.history_bars)
-                    model = train_from_frames(self.cfg, symbol, frames)
-                    model.save(model_path(self.cfg, symbol))
+                    frames = self.market.frames(symbol, cfg.history_bars)
+                    model = train_from_frames(cfg, symbol, frames)
+                    model.save(model_path(cfg, symbol))
                 except (BrokerError, ValueError, OSError) as exc:
                     self.log("error", f"{symbol}: training failed: {exc}")
                     continue
                 self.models[symbol] = model
-                self.log("info", describe(model, self.cfg))
+                self.log("info", describe(model, cfg))
         finally:
             self._emit("trained", list(self.models))  # re-enables the Train button
 
@@ -226,6 +228,7 @@ class TradingEngine:
             self.log("warning", f"Position management: {exc}")
 
     def decide(self, symbol: str, X: pd.DataFrame, meta: pd.DataFrame) -> SignalState:
+        cfg = self.cfg.for_symbol(symbol)
         bar_time = meta["time"].iloc[-1]
         row = X.iloc[[-1]]
         if row.isna().any(axis=None):
@@ -234,17 +237,18 @@ class TradingEngine:
         if model is not None:
             side, prob = model.signal(row)
             trusted = side != 0 and model.is_trusted(
-                side, self.cfg.breakeven_winrate, self.cfg.min_edge, self.cfg.min_validation_signals
+                side, cfg.breakeven_winrate, cfg.min_edge, cfg.min_validation_signals
             )
             note = "" if side == 0 or trusted else "model has no validated edge for this side"
             return SignalState(symbol, side, prob, "model", model.report.precision(side), trusted, bar_time, note)
-        if self.cfg.allow_rule_signals:
+        if cfg.allow_rule_signals:
             side = rule_signal(meta)
             return SignalState(symbol, side, None, "rule", None, side != 0, bar_time, "no model: EMA-cross rule")
         return SignalState(symbol, 0, None, "none", None, False, bar_time, "no model")
 
     def process_symbol(self, symbol: str) -> None:
-        frames = self.market.frames(symbol, self.cfg.live_bars)
+        cfg = self.cfg.for_symbol(symbol)
+        frames = self.market.frames(symbol, cfg.live_bars)
         X, meta = features_for(self.cfg, frames)
         atr = float(meta["atr"].iloc[-1])
         if np.isfinite(atr) and atr > 0:
@@ -266,22 +270,24 @@ class TradingEngine:
 
     def _entry_block(self, symbol: str, trade_symbol: str) -> str:
         """Why a new position may not be opened right now ('' = allowed)."""
+        cfg = self.cfg.for_symbol(symbol)
         now = self.broker.now()
         if self.market.uses_cme_session(symbol):
-            ok, why = entry_allowed(now, self.cfg.avoid_close_minutes, self.cfg.avoid_open_minutes)
+            ok, why = entry_allowed(now, cfg.avoid_close_minutes, cfg.avoid_open_minutes)
             if not ok:
                 return why
-            if self.cfg.flat_before_weekend and is_friday_session(now):
+            if cfg.flat_before_weekend and is_friday_session(now):
                 _, to_close, _ = globex_status(now)
-                if to_close < 60 + self.cfg.avoid_close_minutes:
+                if to_close < 60 + cfg.avoid_close_minutes:
                     return "too close to the weekend close"
         try:
-            self.broker.tick(trade_symbol, max_age_s=self.cfg.stale_quote_seconds)
+            self.broker.tick(trade_symbol, max_age_s=cfg.stale_quote_seconds)
         except BrokerError as exc:
             return str(exc)
         return ""
 
     def act(self, symbol: str, state: SignalState) -> None:
+        cfg = self.cfg.for_symbol(symbol)
         side_name = "BUY" if state.side == 1 else "SELL"
         trade_symbol = state.contract or symbol
         if not self.trading_enabled:
@@ -291,20 +297,20 @@ class TradingEngine:
         mine = [p for p in positions if self.market.owns(symbol, p.symbol)]
         opposite = [p for p in mine if position_side(p) != state.side]
         same = [p for p in mine if position_side(p) == state.side]
-        paper = "[PAPER] " if self.cfg.paper_mode else ""
+        paper = "[PAPER] " if cfg.paper_mode else ""
 
         for p in opposite:
             self.log("trade", f"{paper}{symbol}: closing #{p.ticket} {p.symbol} on opposite {side_name} signal")
-            if not self.cfg.paper_mode:
+            if not cfg.paper_mode:
                 res = self.broker.close(p, "ML bot reverse")
                 if not res.ok:
                     self.log("error", f"{symbol}: close #{p.ticket} failed: {res.message}")
                     return  # don't open the other way while the old trade is still on
-        if len(same) >= self.cfg.max_positions_per_symbol:
+        if len(same) >= cfg.max_positions_per_symbol:
             self.log("info", f"{symbol}: already {len(same)} {side_name} position(s), limit reached")
             return
-        open_count = len(positions) - (0 if self.cfg.paper_mode else len(opposite))
-        if open_count >= self.cfg.max_total_positions:
+        open_count = len(positions) - (0 if cfg.paper_mode else len(opposite))
+        if open_count >= cfg.max_total_positions:
             self.log("info", f"{symbol}: {open_count} bot positions open, total limit reached")
             return
         block = self._entry_block(symbol, trade_symbol)
@@ -313,23 +319,23 @@ class TradingEngine:
             return
 
         atr = self.last_atr[symbol]
-        sl_d, tp_d = self.cfg.sl_atr * atr, self.cfg.tp_atr * atr
+        sl_d, tp_d = cfg.sl_atr * atr, cfg.tp_atr * atr
         spec = self.broker.spec(trade_symbol)
         tick = self.broker.tick(trade_symbol)
-        cost = (tick.ask - tick.bid) + self.cfg.commission_per_lot / spec.tick_value * spec.tick_size
-        if self.cfg.max_cost_r > 0 and cost > self.cfg.max_cost_r * sl_d:
+        cost = (tick.ask - tick.bid) + cfg.commission_per_lot / spec.tick_value * spec.tick_size
+        if cfg.max_cost_r > 0 and cost > cfg.max_cost_r * sl_d:
             self.log("info", f"{symbol} {side_name} skipped: spread + commission is {cost / sl_d:.0%} of the stop "
-                             f"(limit {self.cfg.max_cost_r:.0%}); try a longer base_timeframe")
+                             f"(limit {cfg.max_cost_r:.0%}); try a longer base_timeframe")
             return
         equity = self.broker.account_summary()["equity"]
-        volume, size_note = size_position(spec, sl_d, equity, self.cfg.risk_per_trade_pct,
-                                          self.cfg.lot_size, self.cfg.max_volume)
+        volume, size_note = size_position(spec, sl_d, equity, cfg.risk_per_trade_pct,
+                                          cfg.lot_size, cfg.max_volume)
         if volume <= 0:
             self.log("info", f"{symbol} {side_name} skipped: {size_note}")
             return
         conf = f" p={state.confidence:.2f}" if state.confidence is not None else ""
         what = f"{side_name} {volume:g} {trade_symbol} SL {sl_d:.5g} TP {tp_d:.5g} away (risk {size_note}){conf}"
-        if self.cfg.paper_mode:
+        if cfg.paper_mode:
             self.log("trade", f"[PAPER] would {what}")
             return
         res = self.broker.open_market(trade_symbol, state.side, volume, sl_d, tp_d, f"ML bot {state.source}")
@@ -349,6 +355,7 @@ class TradingEngine:
             if symbol is None:
                 continue  # an instrument no longer in the config: leave it to the user
             inst = self.market.instruments[symbol]
+            cfg = self.cfg.for_symbol(symbol)
             if inst.is_futures:
                 try:
                     front = self.market.trade_symbol(symbol)
@@ -371,14 +378,14 @@ class TradingEngine:
             side = position_side(p)
             tick = self.broker.tick(p.symbol)
             age_s = int(tick.time) - int(p.time)
-            if age_s >= self.cfg.horizon_bars * self.cfg.base_minutes * 60:
+            if age_s >= cfg.horizon_bars * cfg.base_minutes * 60:
                 if self._first_try(p, "time_stop"):
                     res = self.broker.close(p, "ML bot time stop")
                     self.log("trade" if res.ok else "error", f"{p.symbol} #{p.ticket} time stop: {res.message}")
                 continue
             moved = (p.price_current - p.price_open) * side
             sl_behind_entry = (p.sl == 0) or (p.sl < p.price_open if side == 1 else p.sl > p.price_open)
-            if moved >= self.cfg.breakeven_atr * atr and sl_behind_entry and self._first_try(p, "breakeven"):
+            if moved >= cfg.breakeven_atr * atr and sl_behind_entry and self._first_try(p, "breakeven"):
                 res = self.broker.modify_sl(p, p.price_open)
                 self.log("trade" if res.ok else "error", f"{p.symbol} #{p.ticket} SL to breakeven: {res.message}")
         open_tickets = {p.ticket for p in self.broker.positions()}
@@ -386,14 +393,15 @@ class TradingEngine:
 
     def roll_position(self, p: Any, symbol: str, front: str) -> None:
         """Move a position from an old contract to the front contract, keeping its stop/target distances."""
+        cfg = self.cfg.for_symbol(symbol)
         side = position_side(p)
-        sl_d = abs(p.price_current - p.sl) if p.sl else self.cfg.sl_atr * self.last_atr.get(symbol, 0.0)
-        tp_d = abs(p.tp - p.price_current) if p.tp else self.cfg.tp_atr * self.last_atr.get(symbol, 0.0)
+        sl_d = abs(p.price_current - p.sl) if p.sl else cfg.sl_atr * self.last_atr.get(symbol, 0.0)
+        tp_d = abs(p.tp - p.price_current) if p.tp else cfg.tp_atr * self.last_atr.get(symbol, 0.0)
         res = self.broker.close(p, "ML bot roll out")
         if not res.ok:
             self.log("error", f"{symbol}: roll close of #{p.ticket} {p.symbol} failed: {res.message}")
             return
-        if self.cfg.roll_positions == "close" or sl_d <= 0:
+        if cfg.roll_positions == "close" or sl_d <= 0:
             self.log("trade", f"{symbol}: closed #{p.ticket} {p.symbol} (contract rolled to {front})")
             return
         res = self.broker.open_market(front, side, p.volume, sl_d, tp_d, "ML bot roll in")

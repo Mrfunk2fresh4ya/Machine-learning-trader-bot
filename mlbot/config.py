@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
-from typing import List
+from typing import Any, Dict, List
 
 TIMEFRAME_MINUTES = {
     "M1": 1,
@@ -15,6 +15,10 @@ TIMEFRAME_MINUTES = {
     "H4": 240,
     "D1": 1440,
 }
+
+# Settings that may differ per symbol (written by `python main.py search --apply`).
+SYMBOL_KEYS = ("base_timeframe", "context_timeframes", "sl_atr", "tp_atr", "horizon_bars", "breakeven_atr",
+               "min_confidence")
 
 
 @dataclass
@@ -72,6 +76,14 @@ class BotConfig:
     # Backtest
     spread_atr: float = 0.05  # round-trip cost assumed when MT5 spread is unknown
 
+    # Per-symbol settings, e.g. {"MGC": {"base_timeframe": "M15", "context_timeframes": ["H1", "H4"]}}
+    symbol_overrides: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+    def for_symbol(self, symbol: str) -> "BotConfig":
+        """This config with the symbol's own overrides applied."""
+        overrides = self.symbol_overrides.get(symbol)
+        return replace(self, **overrides) if overrides else self
+
     @property
     def base_minutes(self) -> int:
         return TIMEFRAME_MINUTES[self.base_timeframe]
@@ -113,6 +125,15 @@ class BotConfig:
             errors.append("max_volume, commission_per_lot and min_days_to_expiry must not be negative")
         if self.live_bars < 260:
             errors.append("live_bars must be at least 260 (EMA200 warm-up)")
+        for symbol, overrides in self.symbol_overrides.items():
+            bad = set(overrides) - set(SYMBOL_KEYS)
+            if bad:
+                errors.append(f"symbol_overrides[{symbol}]: not a per-symbol setting: {sorted(bad)}")
+                continue
+            try:
+                replace(self, **overrides, symbol_overrides={}).validate()
+            except ValueError as exc:
+                errors.append(f"symbol_overrides[{symbol}]: {str(exc).replace('Invalid config: ', '')}")
         if errors:
             raise ValueError("Invalid config: " + "; ".join(errors))
 

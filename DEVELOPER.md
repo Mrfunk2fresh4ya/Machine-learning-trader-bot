@@ -66,6 +66,19 @@
   implements Globex hours. `MT5Broker` measures the server clock offset at connect and returns
   all bar times in UTC.
 
+## Settings search (`search.py`)
+
+- `evaluate`: features/labels for one candidate; first fully warmed-up row to the start of the
+  holdout is cut into `folds + 1` blocks. Fold k trains on labels ending before block k+1
+  (`train_end - horizon`) and enters trades in block k+1 until one horizon before its end, so no
+  exit reaches the next block or the holdout. Trades go through `backtest.trade_period`, the
+  same loop the backtester uses (trust gate, cost filter).
+- Score = pooled mean R - standard error; eligible with >= `min_trades` and score > 0.
+- `holdout_test` retrains on everything before the holdout and trades it once.
+  `test_holdout_cannot_influence_fold_scores` checks that holdout prices cannot change fold scores.
+- `BotConfig.symbol_overrides` holds per-symbol `SYMBOL_KEYS`; `cfg.for_symbol(symbol)` is used
+  by the engine, `Market.frames`, train and backtest.
+
 ## Engine rules (`engine.py`)
 
 - Acts at most once per closed bar per symbol (`last_bar`), so a lasting signal can't stack trades.
