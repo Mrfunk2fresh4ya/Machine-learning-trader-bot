@@ -8,9 +8,9 @@ import numpy as np
 import pandas as pd
 
 from .config import BotConfig
-from .features import build_features, simulate_trade, triple_barrier_labels
+from .features import simulate_trade, triple_barrier_labels
 from .model import SignalModel
-from .pipeline import columns_for
+from .pipeline import columns_for, features_for
 
 
 @dataclass
@@ -49,7 +49,7 @@ def backtest(
     """Each trade pays a cost: ``cost_atr`` x ATR if given, else ``spread_price`` (in price
     units, e.g. the broker's current spread) converted at that bar's ATR, else config
     ``spread_atr`` x ATR."""
-    X, meta = build_features(frames, cfg.base_timeframe, cfg.context_timeframes)
+    X, meta = features_for(cfg, frames)
     y = triple_barrier_labels(meta, cfg.horizon_bars, cfg.sl_atr, cfg.tp_atr)
     n = len(X)
     split = int(n * train_fraction)
@@ -85,6 +85,9 @@ def backtest(
             cost = spread_price / float(meta["atr"].iloc[idx])
         else:
             cost = cfg.spread_atr
+        if cfg.max_cost_r > 0 and cost / cfg.sl_atr > cfg.max_cost_r:
+            i += 1  # the live engine would skip this trade as too expensive
+            continue
         r, exit_idx = simulate_trade(side, idx, meta, cfg.horizon_bars, cfg.sl_atr, cfg.tp_atr, cost)
         rows.append({"entry_time": meta["close_time"].iloc[idx], "side": side, "r": r,
                      "exit_time": meta["close_time"].iloc[exit_idx]})

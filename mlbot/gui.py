@@ -53,7 +53,7 @@ class App:
 
         ctrl = ttk.LabelFrame(main, text="Trading", padding=8)
         ctrl.pack(fill=tk.X, pady=6)
-        ttk.Label(ctrl, text="Lot size:").grid(row=0, column=0)
+        ttk.Label(ctrl, text="Lots/contracts:").grid(row=0, column=0)
         self.lot_var = tk.DoubleVar(value=self.cfg.lot_size)
         lot_box = ttk.Spinbox(ctrl, from_=0.01, to=100, increment=0.01, textvariable=self.lot_var, width=8,
                               command=self.push_settings)
@@ -78,16 +78,16 @@ class App:
         mid.pack(fill=tk.BOTH, expand=True)
         sig = ttk.LabelFrame(mid, text="Signals (last closed bar)", padding=6)
         sig.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        cols = ("signal", "prob", "validated", "source", "tradable", "bar", "note")
+        cols = ("contract", "signal", "prob", "validated", "source", "tradable", "bar", "note")
         self.tree = ttk.Treeview(sig, columns=cols, show="tree headings", height=8)
         self.tree.heading("#0", text="Symbol")
         self.tree.column("#0", width=80)
-        for c, title, w in zip(cols, ["Signal", "Prob.", "Validated win %", "Source", "Tradable", "Bar", "Note"],
-                               [60, 55, 110, 60, 65, 120, 220]):
+        for c, title, w in zip(cols, ["Trades", "Signal", "Prob.", "Validated win %", "Source", "Tradable", "Bar (UTC)", "Note"],
+                               [75, 55, 50, 100, 55, 60, 110, 220]):
             self.tree.heading(c, text=title)
             self.tree.column(c, width=w, anchor=tk.W)
         for s in self.cfg.symbols:
-            self.tree.insert("", tk.END, iid=s, text=s, values=("...", "", "", "", "", "", ""))
+            self.tree.insert("", tk.END, iid=s, text=s, values=("", "...", "", "", "", "", "", ""))
         self.tree.tag_configure("buy", foreground="#0a7d2c")
         self.tree.tag_configure("sell", foreground="#b3261e")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
@@ -235,6 +235,7 @@ class App:
         self.tree.item(
             s.symbol,
             values=(
+                s.contract,
                 name,
                 f"{s.confidence:.2f}" if s.confidence is not None else "",
                 f"{s.validated_winrate:.0%}" if s.validated_winrate is not None else "",

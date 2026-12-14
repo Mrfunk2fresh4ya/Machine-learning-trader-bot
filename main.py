@@ -1,8 +1,10 @@
-"""ML Trading Bot for MetaTrader 5.
+"""ML Trading Bot for MetaTrader 5 (spot/CFD symbols and exchange futures).
 
-    python main.py                 # open the GUI (paper mode by default)
-    python main.py train           # train models for all symbols in config.json
-    python main.py backtest        # walk-forward backtest for all symbols
+    python main.py                       # open the GUI (paper mode by default)
+    python main.py train                 # train models for all symbols in config.json
+    python main.py backtest              # walk-forward backtest with spread + commission
+    python main.py contracts MGC M6E     # show futures roll schedule and front contract
+    python main.py --config configs/amp-futures.json ...   # use another config
 """
 from __future__ import annotations
 
@@ -13,12 +15,22 @@ from mlbot.broker import BrokerError, MT5Broker
 from mlbot.config import BotConfig
 
 
-def _connect(cfg: BotConfig, path: str) -> MT5Broker:
+def _connect(cfg: BotConfig, path: str):
+    from mlbot.market import Market
+
     broker = MT5Broker(cfg.magic, cfg.deviation_points)
     account = broker.connect(path or cfg.mt5_path)
     kind = "DEMO" if account["is_demo"] else "REAL MONEY"
-    print(f"Connected to {account['server']} #{account['login']} ({kind})")
-    return broker
+    offset = broker.utc_offset.total_seconds() / 3600
+    print(f"Connected to {account['server']} #{account['login']} ({kind}), server clock UTC{offset:+g}")
+    return broker, Market(broker, cfg)
+
+
+def _resolve(market, symbol: str):
+    inst = market.resolve(symbol)
+    if inst is None:
+        raise BrokerError(market.why_unavailable(symbol))
+    return inst
 
 
 def cmd_gui(cfg: BotConfig, args) -> int:
@@ -33,20 +45,21 @@ def cmd_gui(cfg: BotConfig, args) -> int:
 
 
 def cmd_train(cfg: BotConfig, args) -> int:
-    from mlbot.pipeline import describe, fetch_frames, model_path, train_from_frames
+    from mlbot.pipeline import describe, model_path, train_from_frames
 
-    broker = _connect(cfg, args.mt5_path)
+    broker, market = _connect(cfg, args.mt5_path)
     failed = 0
     try:
         for symbol in args.symbols or cfg.symbols:
             try:
-                frames = fetch_frames(broker, cfg, symbol, cfg.history_bars)
+                _resolve(market, symbol)
+                frames = market.frames(symbol, cfg.history_bars)
                 model = train_from_frames(cfg, symbol, frames)
-            except (BrokerError, ValueError) as exc:
+                model.save(model_path(cfg, symbol))
+            except (BrokerError, ValueError, OSError) as exc:
                 print(f"{symbol}: FAILED: {exc}")
                 failed += 1
                 continue
-            model.save(model_path(cfg, symbol))
             print(describe(model, cfg))
     finally:
         broker.shutdown()
@@ -55,15 +68,20 @@ def cmd_train(cfg: BotConfig, args) -> int:
 
 def cmd_backtest(cfg: BotConfig, args) -> int:
     from mlbot.backtest import backtest
-    from mlbot.pipeline import fetch_frames
 
-    broker = _connect(cfg, args.mt5_path)
+    broker, market = _connect(cfg, args.mt5_path)
     try:
         for symbol in args.symbols or cfg.symbols:
             try:
-                frames = fetch_frames(broker, cfg, symbol, cfg.history_bars)
-                spread = None if args.cost_atr is not None else broker.spread_price(symbol)
-                result = backtest(cfg, symbol, frames, cost_atr=args.cost_atr, spread_price=spread,
+                _resolve(market, symbol)
+                frames = market.frames(symbol, cfg.history_bars)
+                cost_price = None
+                if args.cost_atr is None:
+                    trade_symbol = market.trade_symbol(symbol)
+                    spec = broker.spec(trade_symbol)
+                    commission = cfg.commission_per_lot / spec.tick_value * spec.tick_size
+                    cost_price = broker.spread_price(trade_symbol) + commission
+                result = backtest(cfg, symbol, frames, cost_atr=args.cost_atr, spread_price=cost_price,
                                   only_trusted=not args.all_signals)
             except (BrokerError, ValueError) as exc:
                 print(f"{symbol}: FAILED: {exc}")
@@ -73,6 +91,22 @@ def cmd_backtest(cfg: BotConfig, args) -> int:
                 out = f"backtest_{symbol}.csv"
                 result.trade_log.to_csv(out, index=False)
                 print(f"  trades written to {out}")
+    finally:
+        broker.shutdown()
+    return 0
+
+
+def cmd_contracts(cfg: BotConfig, args) -> int:
+    broker, market = _connect(cfg, args.mt5_path)
+    try:
+        for symbol in args.symbols or cfg.symbols:
+            try:
+                _resolve(market, symbol)
+                print(symbol)
+                for line in market.contracts_report(symbol):
+                    print(line)
+            except BrokerError as exc:
+                print(f"{symbol}: {exc}")
     finally:
         broker.shutdown()
     return 0
@@ -89,9 +123,11 @@ def main(argv=None) -> int:
     p_bt = sub.add_parser("backtest", help="walk-forward backtest from MT5 history")
     p_bt.add_argument("symbols", nargs="*")
     p_bt.add_argument("--cost-atr", type=float, default=None,
-                      help="fixed cost per trade in ATR (default: the symbol's current spread from MT5)")
+                      help="fixed cost per trade in ATR (default: current spread + commission_per_lot)")
     p_bt.add_argument("--all-signals", action="store_true", help="also trade sides the model is not trusted on")
     p_bt.add_argument("--csv", action="store_true", help="write each symbol's trades to a CSV")
+    p_c = sub.add_parser("contracts", help="show futures contracts, roll dates and the front contract")
+    p_c.add_argument("symbols", nargs="*")
     args = parser.parse_args(argv)
 
     try:
@@ -99,7 +135,7 @@ def main(argv=None) -> int:
     except ValueError as exc:
         print(exc, file=sys.stderr)
         return 2
-    command = {"train": cmd_train, "backtest": cmd_backtest}.get(args.command, cmd_gui)
+    command = {"train": cmd_train, "backtest": cmd_backtest, "contracts": cmd_contracts}.get(args.command, cmd_gui)
     try:
         return command(cfg, args)
     except BrokerError as exc:

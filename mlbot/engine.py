@@ -17,9 +17,11 @@ import pandas as pd
 
 from .broker import BrokerError, position_side
 from .config import BotConfig
-from .features import build_features
+from .market import Market
 from .model import ModelLoadError, SignalModel
-from .pipeline import columns_for, describe, fetch_frames, model_path, train_from_frames
+from .pipeline import columns_for, describe, features_for, model_path, train_from_frames
+from .risk import size_position
+from .sessions import entry_allowed, globex_status, is_friday_session
 
 
 @dataclass
@@ -32,6 +34,7 @@ class SignalState:
     tradable: bool
     bar_time: Optional[pd.Timestamp]
     note: str = ""
+    contract: str = ""  # what orders go to (front futures contract, or the symbol itself)
 
 
 def rule_signal(meta: pd.DataFrame) -> int:
@@ -54,14 +57,15 @@ class TradingEngine:
         config.validate()
         self.cfg = config
         self.broker = broker
+        self.market = Market(broker, config)
         self.events: queue.Queue = events if events is not None else queue.Queue()
         self.commands: queue.Queue = queue.Queue()
         self.trading_enabled = False
         self.models: Dict[str, SignalModel] = {}
         self.last_bar: Dict[str, pd.Timestamp] = {}
         self.last_atr: Dict[str, float] = {}
-        self.available: List[str] = list(config.symbols)  # narrowed to what the broker offers on connect
-        self._attempted: Dict[Tuple[int, str], Any] = {}  # (ticket, action) -> bar, to retry at most once per bar
+        self.available: List[str] = []  # configured symbols the broker offers (set on connect)
+        self._attempted: Dict[Tuple[int, str], Any] = {}  # (ticket, action) -> bar: retry once per bar
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -120,6 +124,7 @@ class TradingEngine:
             self._emit("account", account)
             kind = "DEMO" if account["is_demo"] else "REAL MONEY"
             self.log("info", f"Connected to {account['server']} account {account['login']} ({kind})")
+            self.market = Market(self.broker, self.cfg)
             self.check_symbols()
             self.load_models()
         elif name == "set_trading":
@@ -132,6 +137,7 @@ class TradingEngine:
                 new = dataclasses.replace(self.cfg, **args[0])
                 new.validate()
                 self.cfg = new
+                self.market.cfg = new
                 self.broker.magic = new.magic
             except (TypeError, ValueError) as exc:
                 self.log("error", f"Setting not applied: {exc}")
@@ -148,16 +154,26 @@ class TradingEngine:
 
     # --------------------------------------------------------------- symbols
     def check_symbols(self) -> None:
-        """Skip symbols the broker does not offer, once, instead of erroring every cycle."""
+        """Resolve each configured name to a spot symbol or a futures root; skip the rest once."""
         self.available = []
         for symbol in self.cfg.symbols:
-            if self.broker.has_symbol(symbol):
-                self.available.append(symbol)
+            try:
+                inst = self.market.resolve(symbol)
+            except BrokerError as exc:
+                self.log("warning", f"{symbol}: {exc}")
+                inst = None
+            if inst is None:
+                why = self.market.why_unavailable(symbol)
+                self.log("warning", f"{symbol}: {why}. Skipped; edit symbols in config.json.")
+                self._emit("signal", SignalState(symbol, 0, None, "none", None, False, None, why.split(";")[0]))
                 continue
-            hint = self.broker.suggest_symbols(symbol)
-            tip = f"; similar: {', '.join(hint)}" if hint else "; nothing similar on this broker"
-            self.log("warning", f"{symbol} is not offered by this broker, skipped{tip}. Edit symbols in config.json.")
-            self._emit("signal", SignalState(symbol, 0, None, "none", None, False, None, "not offered by this broker"))
+            self.available.append(symbol)
+            if inst.is_futures:
+                try:
+                    front = self.market.trade_symbol(symbol)
+                    self.log("info", f"{symbol}: futures, trading front contract {front}")
+                except BrokerError as exc:
+                    self.log("warning", str(exc))
 
     # ---------------------------------------------------------------- models
     def load_models(self) -> None:
@@ -182,7 +198,7 @@ class TradingEngine:
                     continue
                 self.log("info", f"{symbol}: training on {self.cfg.history_bars} bars per timeframe...")
                 try:
-                    frames = fetch_frames(self.broker, self.cfg, symbol, self.cfg.history_bars)
+                    frames = self.market.frames(symbol, self.cfg.history_bars)
                     model = train_from_frames(self.cfg, symbol, frames)
                     model.save(model_path(self.cfg, symbol))
                 except (BrokerError, ValueError, OSError) as exc:
@@ -228,12 +244,16 @@ class TradingEngine:
         return SignalState(symbol, 0, None, "none", None, False, bar_time, "no model")
 
     def process_symbol(self, symbol: str) -> None:
-        frames = fetch_frames(self.broker, self.cfg, symbol, self.cfg.live_bars)
-        X, meta = build_features(frames, self.cfg.base_timeframe, self.cfg.context_timeframes)
+        frames = self.market.frames(symbol, self.cfg.live_bars)
+        X, meta = features_for(self.cfg, frames)
         atr = float(meta["atr"].iloc[-1])
         if np.isfinite(atr) and atr > 0:
             self.last_atr[symbol] = atr
         state = self.decide(symbol, X, meta)
+        try:
+            state.contract = self.market.trade_symbol(symbol)
+        except BrokerError as exc:
+            state.contract, state.tradable, state.note = "", False, str(exc)
         self._emit("signal", state)
         self._emit("chart", symbol, meta[["time", "close", "ema9", "ema21"]].tail(80).reset_index(drop=True))
 
@@ -244,19 +264,37 @@ class TradingEngine:
         if state.side != 0 and state.tradable and symbol in self.last_atr:
             self.act(symbol, state)
 
+    def _entry_block(self, symbol: str, trade_symbol: str) -> str:
+        """Why a new position may not be opened right now ('' = allowed)."""
+        now = self.broker.now()
+        if self.market.uses_cme_session(symbol):
+            ok, why = entry_allowed(now, self.cfg.avoid_close_minutes, self.cfg.avoid_open_minutes)
+            if not ok:
+                return why
+            if self.cfg.flat_before_weekend and is_friday_session(now):
+                _, to_close, _ = globex_status(now)
+                if to_close < 60 + self.cfg.avoid_close_minutes:
+                    return "too close to the weekend close"
+        try:
+            self.broker.tick(trade_symbol, max_age_s=self.cfg.stale_quote_seconds)
+        except BrokerError as exc:
+            return str(exc)
+        return ""
+
     def act(self, symbol: str, state: SignalState) -> None:
         side_name = "BUY" if state.side == 1 else "SELL"
+        trade_symbol = state.contract or symbol
         if not self.trading_enabled:
             self.log("signal", f"{symbol} {side_name} signal ({state.source}); auto-trading is off")
             return
         positions = self.broker.positions()
-        mine = [p for p in positions if p.symbol == symbol]
+        mine = [p for p in positions if self.market.owns(symbol, p.symbol)]
         opposite = [p for p in mine if position_side(p) != state.side]
         same = [p for p in mine if position_side(p) == state.side]
         paper = "[PAPER] " if self.cfg.paper_mode else ""
 
         for p in opposite:
-            self.log("trade", f"{paper}{symbol}: closing #{p.ticket} on opposite {side_name} signal")
+            self.log("trade", f"{paper}{symbol}: closing #{p.ticket} {p.symbol} on opposite {side_name} signal")
             if not self.cfg.paper_mode:
                 res = self.broker.close(p, "ML bot reverse")
                 if not res.ok:
@@ -269,28 +307,68 @@ class TradingEngine:
         if open_count >= self.cfg.max_total_positions:
             self.log("info", f"{symbol}: {open_count} bot positions open, total limit reached")
             return
+        block = self._entry_block(symbol, trade_symbol)
+        if block:
+            self.log("info", f"{symbol} {side_name} skipped: {block}")
+            return
 
         atr = self.last_atr[symbol]
         sl_d, tp_d = self.cfg.sl_atr * atr, self.cfg.tp_atr * atr
-        conf = f" p={state.confidence:.2f}" if state.confidence is not None else ""
-        if self.cfg.paper_mode:
-            self.log("trade", f"[PAPER] would {side_name} {self.cfg.lot_size} {symbol} SL {sl_d:.5g} TP {tp_d:.5g} away{conf}")
+        spec = self.broker.spec(trade_symbol)
+        tick = self.broker.tick(trade_symbol)
+        cost = (tick.ask - tick.bid) + self.cfg.commission_per_lot / spec.tick_value * spec.tick_size
+        if self.cfg.max_cost_r > 0 and cost > self.cfg.max_cost_r * sl_d:
+            self.log("info", f"{symbol} {side_name} skipped: spread + commission is {cost / sl_d:.0%} of the stop "
+                             f"(limit {self.cfg.max_cost_r:.0%}); try a longer base_timeframe")
             return
-        res = self.broker.open_market(symbol, state.side, self.cfg.lot_size, sl_d, tp_d, f"ML bot {state.source}")
+        equity = self.broker.account_summary()["equity"]
+        volume, size_note = size_position(spec, sl_d, equity, self.cfg.risk_per_trade_pct,
+                                          self.cfg.lot_size, self.cfg.max_volume)
+        if volume <= 0:
+            self.log("info", f"{symbol} {side_name} skipped: {size_note}")
+            return
+        conf = f" p={state.confidence:.2f}" if state.confidence is not None else ""
+        what = f"{side_name} {volume:g} {trade_symbol} SL {sl_d:.5g} TP {tp_d:.5g} away (risk {size_note}){conf}"
+        if self.cfg.paper_mode:
+            self.log("trade", f"[PAPER] would {what}")
+            return
+        res = self.broker.open_market(trade_symbol, state.side, volume, sl_d, tp_d, f"ML bot {state.source}")
         if res.ok:
-            self.log("trade", f"{symbol} {side_name} {self.cfg.lot_size} opened at {res.price}{conf}")
+            self.log("trade", f"Opened {what} at {res.price}")
         else:
             self.log("error", f"{symbol} {side_name} failed: {res.message}")
 
+    # ------------------------------------------------------------ management
     def manage_positions(self) -> None:
-        """Breakeven and time-stop for the bot's own live positions."""
+        """Rolls, weekend flattening, time stop and breakeven for the bot's own live positions."""
         if not self.trading_enabled or self.cfg.paper_mode:
             return
+        now = self.broker.now()
         for p in self.broker.positions():
-            side = position_side(p)
-            atr = self.last_atr.get(p.symbol)
+            symbol = self.market.instrument_of(p.symbol)
+            if symbol is None:
+                continue  # an instrument no longer in the config: leave it to the user
+            inst = self.market.instruments[symbol]
+            if inst.is_futures:
+                try:
+                    front = self.market.trade_symbol(symbol)
+                except BrokerError as exc:
+                    self.log("warning", f"{p.symbol} #{p.ticket}: cannot roll: {exc}")
+                    front = p.symbol
+                if p.symbol != front:
+                    if self._first_try(p, "roll"):
+                        self.roll_position(p, symbol, front)
+                    continue
+            if self.cfg.flat_before_weekend and self.market.uses_cme_session(symbol) and is_friday_session(now):
+                _, to_close, _ = globex_status(now)
+                if 0 <= to_close <= self.cfg.avoid_close_minutes and self._first_try(p, "weekend"):
+                    res = self.broker.close(p, "ML bot weekend flat")
+                    self.log("trade" if res.ok else "error", f"{p.symbol} #{p.ticket} flat before weekend: {res.message}")
+                    continue
+            atr = self.last_atr.get(symbol)
             if atr is None:
                 continue
+            side = position_side(p)
             tick = self.broker.tick(p.symbol)
             age_s = int(tick.time) - int(p.time)
             if age_s >= self.cfg.horizon_bars * self.cfg.base_minutes * 60:
@@ -306,10 +384,27 @@ class TradingEngine:
         open_tickets = {p.ticket for p in self.broker.positions()}
         self._attempted = {k: v for k, v in self._attempted.items() if k[0] in open_tickets}
 
+    def roll_position(self, p: Any, symbol: str, front: str) -> None:
+        """Move a position from an old contract to the front contract, keeping its stop/target distances."""
+        side = position_side(p)
+        sl_d = abs(p.price_current - p.sl) if p.sl else self.cfg.sl_atr * self.last_atr.get(symbol, 0.0)
+        tp_d = abs(p.tp - p.price_current) if p.tp else self.cfg.tp_atr * self.last_atr.get(symbol, 0.0)
+        res = self.broker.close(p, "ML bot roll out")
+        if not res.ok:
+            self.log("error", f"{symbol}: roll close of #{p.ticket} {p.symbol} failed: {res.message}")
+            return
+        if self.cfg.roll_positions == "close" or sl_d <= 0:
+            self.log("trade", f"{symbol}: closed #{p.ticket} {p.symbol} (contract rolled to {front})")
+            return
+        res = self.broker.open_market(front, side, p.volume, sl_d, tp_d, "ML bot roll in")
+        self.log("trade" if res.ok else "error",
+                 f"{symbol}: rolled {'BUY' if side == 1 else 'SELL'} {p.volume:g} {p.symbol} -> {front}: {res.message}")
+
     def _first_try(self, position: Any, action: str) -> bool:
         """True once per closed bar for each (position, action), so a broker refusal is not retried every cycle."""
         key = (position.ticket, action)
-        bar = self.last_bar.get(position.symbol)
+        symbol = self.market.instrument_of(position.symbol) or position.symbol
+        bar = self.last_bar.get(symbol)
         if self._attempted.get(key) == bar:
             return False
         self._attempted[key] = bar

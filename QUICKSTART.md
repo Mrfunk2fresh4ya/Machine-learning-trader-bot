@@ -35,6 +35,20 @@
 6. **Demo trading.** Untick *Paper mode*. The bot asks for confirmation and shows
    whether the account is DEMO or REAL MONEY.
 
+## AMP Global (CME futures)
+
+AMP's MT5 server has no spot gold or crypto, and its EURUSD is data-only. Use the futures preset:
+
+```bash
+python main.py --config configs/amp-futures.json contracts   # MGC, M6E, MES, MNQ -> front contracts
+python main.py --config configs/amp-futures.json train
+python main.py --config configs/amp-futures.json backtest
+python main.py --config configs/amp-futures.json             # GUI
+```
+
+The "Trades" column in the GUI shows which contract orders go to (e.g. `MGC -> MGCG27`).
+Contracts roll automatically. Edit `commission_per_lot` to your actual round-turn commission.
+
 ## Buttons
 
 - **Start / Stop auto-trading**: signals are always shown; orders only go out while this is on.

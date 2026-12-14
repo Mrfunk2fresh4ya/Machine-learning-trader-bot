@@ -8,6 +8,7 @@ from conftest import make_frames
 from mlbot.broker import BUY, SELL, MT5Broker, OrderResult, normalize_volume
 from mlbot.config import BotConfig
 from mlbot.engine import TradingEngine
+from mlbot.risk import InstrumentSpec
 
 MAGIC = 777
 
@@ -36,9 +37,21 @@ class FakeBroker:
     def positions(self, symbol=None):
         return [p for p in self.open_positions if p.magic == self.magic and (symbol is None or p.symbol == symbol)]
 
-    def tick(self, symbol):
+    def now(self):
         last = self.frames["M5"].iloc[len(self.frames["M5"]) - self.offset - 1]
-        return SimpleNamespace(time=int((last.time + pd.Timedelta(minutes=5)).timestamp()))
+        return last.time + pd.Timedelta(minutes=5, seconds=1)
+
+    def tick(self, symbol, max_age_s=None):
+        return SimpleNamespace(time=int(self.now().timestamp()), bid=100.0, ask=100.1)
+
+    def spec(self, symbol):
+        return InstrumentSpec(symbol, 0.01, 0.01, 0.01, 100.0, 0.01, 2)
+
+    def contracts(self, root):
+        return []
+
+    def symbol_status(self, symbol):
+        return "tradable" if symbol in self.symbols else "missing"
 
     def add_position(self, symbol, side, magic=MAGIC, price_open=100.0, price_current=100.0, sl=0.0, age_min=0, profit=0.0):
         self._ticket += 1
@@ -71,7 +84,7 @@ class FakeBroker:
         return ["EURUSD.m"] if symbol.startswith("EUR") else []
 
     def account_summary(self):
-        return {"login": 1, "server": "Fake", "balance": 1000.0, "equity": 1000.0, "currency": "USD", "is_demo": True}
+        return {"login": 1, "server": "Fake", "balance": 10000.0, "equity": 10000.0, "currency": "USD", "is_demo": True}
 
     def shutdown(self):
         self.shutdowns += 1
@@ -99,8 +112,10 @@ def make_engine(market, side=1, paper=False, trading=True, **cfg):
     broker = FakeBroker(market)
     broker.offset = 50
     eng = TradingEngine(config, broker, queue.Queue())
+    eng.check_symbols()
     eng.models["AAA"] = StubModel(side)
     eng.trading_enabled = trading
+    logs(eng)
     return eng, broker
 
 
@@ -228,8 +243,8 @@ def test_unknown_symbols_skipped_once(market):
     eng.check_symbols()
     msgs = logs(eng)
     assert eng.available == ["AAA"]
-    assert any("EURXXX is not offered" in m and "EURUSD.m" in m for m in msgs)
-    assert any("ZZZ is not offered" in m and "nothing similar" in m for m in msgs)
+    assert any("EURXXX: not offered" in m and "EURUSD.m" in m for m in msgs)
+    assert any(m.startswith("ZZZ: not offered by this broker.") for m in msgs)
     eng.cycle()
     eng.cycle()
     assert not any("ZZZ" in m for m in logs(eng))  # no repeated errors every cycle

@@ -81,7 +81,7 @@ def test_train_and_backtest_on_market_like_data(frames):
 
 
 def test_backtest_charges_spread(frames):
-    cfg = BotConfig()
+    cfg = BotConfig(max_cost_r=0)  # measure cost charging alone, without the cost filter
     free = backtest(cfg, "SYN", frames, only_trusted=False, cost_atr=0.0)
     costly = backtest(cfg, "SYN", frames, only_trusted=False, spread_price=0.5)
     if free.trades:

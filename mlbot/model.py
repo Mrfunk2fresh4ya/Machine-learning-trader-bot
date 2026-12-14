@@ -12,7 +12,7 @@ import pandas as pd
 import sklearn
 from sklearn.ensemble import HistGradientBoostingClassifier
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 
 
 class ModelLoadError(Exception):

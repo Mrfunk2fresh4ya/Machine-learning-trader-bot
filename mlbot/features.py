@@ -17,6 +17,7 @@ import pandas as pd
 
 from .config import TIMEFRAME_MINUTES
 from .indicators import add_indicators
+from .sessions import time_features as _time_features
 
 _BASE_FEATURES = [
     "ret1",
@@ -37,11 +38,16 @@ _BASE_FEATURES = [
     "volume_ratio",
 ]
 
+TIME_FEATURES = ["tod_sin", "tod_cos", "us_cash", "london", "dow"]
+
 META_COLUMNS = ["time", "close_time", "open", "high", "low", "close", "atr", "ema9", "ema21", "ema50", "ema200"]
 
 
-def feature_columns(base_tf: str, context_tfs: Sequence[str]) -> List[str]:
-    return [f"{tf}_{name}" for tf in [base_tf, *context_tfs] for name in _BASE_FEATURES]
+def feature_columns(base_tf: str, context_tfs: Sequence[str], time_features: bool = False) -> List[str]:
+    cols = [f"{tf}_{name}" for tf in [base_tf, *context_tfs] for name in _BASE_FEATURES]
+    if time_features:
+        cols += [f"time_{name}" for name in TIME_FEATURES]
+    return cols
 
 
 def _tf_features(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame]:
@@ -71,7 +77,7 @@ def _tf_features(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def build_features(
-    frames: Dict[str, pd.DataFrame], base_tf: str, context_tfs: Sequence[str]
+    frames: Dict[str, pd.DataFrame], base_tf: str, context_tfs: Sequence[str], time_features: bool = False
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Build the feature matrix for every base bar.
 
@@ -96,7 +102,10 @@ def build_features(
         joined = pd.merge_asof(keys, ctx_feats, on="close_time", direction="backward")
         X = pd.concat([X, joined.drop(columns="close_time")], axis=1)
 
-    return X[feature_columns(base_tf, context_tfs)], meta
+    if time_features:
+        # Times are UTC; the features describe the bar's close (known when the bar closes).
+        X = pd.concat([X, _time_features(meta["close_time"]).add_prefix("time_")], axis=1)
+    return X[feature_columns(base_tf, context_tfs, time_features)], meta
 
 
 def _first_hit(hit_win: np.ndarray, hit_loss: np.ndarray) -> int:

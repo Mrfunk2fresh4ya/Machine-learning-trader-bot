@@ -41,6 +41,31 @@
 - Models are saved as `models/<SYMBOL>.joblib` with the feature list, scikit-learn version
   and report. Loading refuses files with different features or library versions.
 
+## Instruments and futures (`market.py`, `futures.py`)
+
+- `Market.resolve(name)`: tradable symbol -> spot; otherwise, if the broker lists contracts
+  `NAME + month code + year` -> futures root with a `ContinuousFeed`; else unavailable (with a
+  reason: missing, or data-only, plus futures suggestions).
+- `roll_schedule`: per consecutive contract pair, roll at the day after the first full day the
+  newer contract's D1 volume (real volume if available) exceeds the older's, capped at
+  `expiry - min_days_to_expiry`. Contracts without an expiry get one estimated from their month.
+- `front_contract`: the volume leader, or the next contract if the leader is close-only or too
+  near expiry. This is what orders go to.
+- `stitch`: each newer contract is fetched from one day before its roll; the ratio
+  new/old close at the last common timestamp before the roll scales all older bars.
+- `ContinuousFeed.bars` caches finished segments; only the current one is re-read each cycle.
+- Positions belong to a root if their symbol parses as one of its contracts.
+
+## Risk, costs, sessions (`risk.py`, `sessions.py`)
+
+- `size_position`: `risk_pct` of equity / (stop distance / tick size x tick value), floored to the
+  volume step, capped by `max_volume`; 0 if the minimum size exceeds the budget.
+- Cost filter: (spread + commission in price) / stop distance must be <= `max_cost_r`, live and
+  in backtests.
+- `sessions.py` converts UTC to US Eastern with the DST rules (no tz database needed) and
+  implements Globex hours. `MT5Broker` measures the server clock offset at connect and returns
+  all bar times in UTC.
+
 ## Engine rules (`engine.py`)
 
 - Acts at most once per closed bar per symbol (`last_bar`), so a lasting signal can't stack trades.

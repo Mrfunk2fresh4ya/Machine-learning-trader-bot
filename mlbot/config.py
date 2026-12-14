@@ -41,11 +41,27 @@ class BotConfig:
     allow_rule_signals: bool = True  # EMA-cross fallback when a symbol has no model
 
     # Risk
-    lot_size: float = 0.01
+    lot_size: float = 0.01  # fixed size per trade (lots or contracts) when risk_per_trade_pct is 0
+    risk_per_trade_pct: float = 0.0  # >0: size each trade to risk this % of equity at the stop
+    max_volume: float = 0.0  # cap per trade (0 = none)
     max_positions_per_symbol: int = 1
     max_total_positions: int = 3
     magic: int = 20250225  # identifies the bot's own positions
     deviation_points: int = 20
+
+    # Futures (a symbol that is not tradable as-is but has dated contracts, e.g. MGC -> MGCG27)
+    min_days_to_expiry: float = 3.0  # never open, and roll out of, contracts closer to expiry than this
+    roll_positions: str = "roll"  # "roll": move open positions to the new front contract; "close": just close
+    commission_per_lot: float = 0.0  # round-turn commission per lot/contract, account currency
+    max_cost_r: float = 0.2  # skip trades whose spread + commission exceeds this fraction of the stop (0 = off)
+
+    # Sessions
+    session_filter: str = "auto"  # "auto" (CME rules for futures), "cme" (all symbols) or "none"
+    avoid_close_minutes: float = 15.0  # no new entries this close to a session close
+    avoid_open_minutes: float = 5.0  # ...or this soon after a session open
+    flat_before_weekend: bool = False  # close bot positions before the Friday close
+    stale_quote_seconds: float = 180.0  # no entries when the last quote is older than this
+    time_features: bool = True  # add time-of-day / session features to the model
 
     # Runtime
     paper_mode: bool = True  # log trades instead of sending them
@@ -85,6 +101,16 @@ class BotConfig:
             errors.append("lot_size must be positive")
         if self.max_positions_per_symbol < 1 or self.max_total_positions < 1:
             errors.append("position limits must be at least 1")
+        if self.roll_positions not in ("roll", "close"):
+            errors.append("roll_positions must be 'roll' or 'close'")
+        if self.session_filter not in ("auto", "cme", "none"):
+            errors.append("session_filter must be 'auto', 'cme' or 'none'")
+        if not 0 <= self.risk_per_trade_pct <= 5:
+            errors.append("risk_per_trade_pct must be between 0 and 5")
+        if self.max_cost_r < 0:
+            errors.append("max_cost_r must not be negative")
+        if self.max_volume < 0 or self.commission_per_lot < 0 or self.min_days_to_expiry < 0:
+            errors.append("max_volume, commission_per_lot and min_days_to_expiry must not be negative")
         if self.live_bars < 260:
             errors.append("live_bars must be at least 260 (EMA200 warm-up)")
         if errors:
